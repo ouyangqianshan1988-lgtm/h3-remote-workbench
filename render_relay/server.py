@@ -28,6 +28,7 @@ def make_app(key, static_root):
     if len(key) < 32:
         raise ValueError('RELAY_SECRET must contain at least 32 characters')
     control = None
+    last_stream = 0.0
     pending = {}
     active = set()
 
@@ -54,18 +55,23 @@ def make_app(key, static_root):
         finally:
             if control is ws:
                 control = None
-            for future in list(pending.values()):
-                if not future.done():
-                    future.set_exception(ConnectionError('Workstation disconnected'))
+                for future in list(pending.values()):
+                    if not future.done():
+                        future.set_exception(ConnectionError('Workstation disconnected'))
         return ws
 
     async def stream(request):
+        nonlocal last_stream
         authenticate(request)
         future = pending.get(request.match_info['id'])
         if future is None or future.done():
             raise web.HTTPNotFound()
         ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1024 * 1024)
         await ws.prepare(request)
+        if future.done():
+            await ws.close()
+            return ws
+        last_stream = asyncio.get_running_loop().time()
         finished = asyncio.Event()
         future.set_result((ws, finished))
         await finished.wait()
@@ -73,6 +79,7 @@ def make_app(key, static_root):
         return ws
 
     async def proxy(request):
+        nonlocal control
         if request.path == '/config.js':
             return web.Response(text="window.PORTAL_API = '';\n", content_type='application/javascript',
                                 headers={'Cache-Control': 'no-store'})
@@ -98,9 +105,19 @@ def make_app(key, static_root):
             forward = headers(list(request.headers.items()))
             forward = [(k, v) for k, v in forward if k.lower() not in ('x-forwarded-proto', 'x-forwarded-host')]
             forward.extend([('X-Forwarded-Proto', 'https'), ('X-Forwarded-Host', request.host)])
-            await control.send_json({'id': ident, 'method': request.method,
-                                     'path': request.raw_path, 'headers': forward})
-            ws, finished = await asyncio.wait_for(future, 20)
+            channel = control
+            started = asyncio.get_running_loop().time()
+            try:
+                await channel.send_json({'id': ident, 'method': request.method,
+                                         'path': request.raw_path, 'headers': forward})
+                ws, finished = await asyncio.wait_for(future, 20)
+            except (asyncio.TimeoutError, OSError):
+                # A half-open control socket must not block a reconnect forever.
+                # Keep independent in-flight transfers and newer channels intact.
+                if control is channel and last_stream <= started:
+                    control = None
+                    asyncio.create_task(channel.close())
+                raise
 
             async def send_body():
                 total = 0
